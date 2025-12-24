@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Binding 0: Top Level Acceleration Structure
+layout(binding = 0, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+// Binding 1: Output Image (Storage Image)
+layout(binding = 1, set = 0, rgba8) uniform image2D resultImage;
+
+// Binding 2: Camera Data (Simplified for POC)
+layout(binding = 2, set = 0) uniform CameraData {
+    mat4 viewInverse;
+    mat4 projInverse;
+    vec4 lightDir;
+} cam;
+
+void main() {
+    ivec2 dim = imageSize(resultImage);
+    ivec2 coords = ivec2(gl_GlobalInvocationID.xy);
+
+    if (coords.x >= dim.x || coords.y >= dim.y) return;
+
+    // 1. Calculate World Position from Screen Coord (Simplified)
+    const vec2 pixelCenter = vec2(coords) + vec2(0.5);
+    const vec2 inUV = pixelCenter / vec2(dim);
+    vec2 d = inUV * 2.0 - 1.0;
+
+    vec4 origin = cam.viewInverse * vec4(0, 0, 0, 1);
+    vec4 target = cam.projInverse * vec4(d.x, d.y, 1, 1);
+    vec4 direction = cam.viewInverse * vec4(normalize(target.xyz), 0);
+
+    // 2. Initialize Ray Query
+    rayQueryEXT rayQuery;
+    
+    // Origin, TMin, Direction, TMax
+    vec3 rayOrigin = origin.xyz;
+    vec3 rayDir = normalize(cam.lightDir.xyz); // Shadow ray to light
+    float tMin = 0.01;
+    float tMax = 1000.0;
+
+    rayQueryInitializeEXT(rayQuery, topLevelAS, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, rayOrigin, tMin, rayDir, tMax);
+
+    // 3. Traverse
+    while(rayQueryProceedEXT(rayQuery)) {}
+
+    // 4. Check Result
+    float shadow = 1.0;
+    if (rayQueryGetIntersectionTypeEXT(rayQuery, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+        shadow = 0.0; // Hit something
+    }
+
+    imageStore(resultImage, coords, vec4(shadow, shadow, shadow, 1.0));
+}

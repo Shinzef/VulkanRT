@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "vulkanrt",
+  "version": "${version}",
+  "name": "VulkanRT",
+  "description": "Hardware Ray Tracing Interop",
+  "authors": ["YourName"],
+  "contact": { "sources": "https://github.com/FabricMC/fabric-example-mod" },
+  "license": "MIT",
+  "icon": "assets/vulkanrt/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [ "com.vulkanrt.VulkanRTMod" ]
+  },
+  "mixins": [ "vulkanrt.mixins.json" ],
+  "depends": {
+    "fabricloader": ">=0.16.9",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
