@@ -1,8 +1,9 @@
 package com.vulkanrt.sys;
 
 import com.vulkanrt.VulkanRTMod;
+import net.minecraft.client.MinecraftClient;
 import org.lwjgl.opengl.GL11;
-import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL13; // Added GL13 for GL_TEXTURE0
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
@@ -20,34 +21,46 @@ public class RenderSystemBridge {
     private static void init() {
         if (initialized) return;
 
-        // DEBUG: Simple Red Shader to verify visibility first
+        VulkanRTMod.LOGGER.info("[RenderSystemBridge] Initializing Texture Overlay...");
+        
+        // Make sure SharedTextureManager is ready
+        if (SharedTextureManager.getGlTextureId() == 0) {
+             SharedTextureManager.init(null, 1920, 1080); // Dummy init for testing
+        }
+
+        // Textured Shader
         String vertexSource = "#version 330 core\n" +
                 "layout (location = 0) in vec3 aPos;\n" +
+                "out vec2 TexCoord;\n" +
                 "void main() {\n" +
                 "    gl_Position = vec4(aPos, 1.0);\n" +
+                "    // Convert position (-1 to 1) to UV (0 to 1)\n" +
+                "    TexCoord = (aPos.xy + 1.0) / 2.0;\n" +
                 "}";
 
         String fragmentSource = "#version 330 core\n" +
                 "out vec4 FragColor;\n" +
+                "in vec2 TexCoord;\n" +
+                "uniform sampler2D screenTexture;\n" +
                 "void main() {\n" +
-                "    FragColor = vec4(1.0, 0.0, 0.0, 1.0); // Solid RED\n" +
+                "    // Sample the Vulkan texture\n" +
+                "    FragColor = texture(screenTexture, TexCoord);\n" +
+                "    // Force Alpha to 1.0 so we see it even if texture is transparent\n" +
+                "    FragColor.a = 1.0;\n" +
                 "}";
 
         int vertexShader = GL20.glCreateShader(GL20.GL_VERTEX_SHADER);
         GL20.glShaderSource(vertexShader, vertexSource);
         GL20.glCompileShader(vertexShader);
-        checkCompileErrors(vertexShader, "VERTEX");
-
+        
         int fragmentShader = GL20.glCreateShader(GL20.GL_FRAGMENT_SHADER);
         GL20.glShaderSource(fragmentShader, fragmentSource);
         GL20.glCompileShader(fragmentShader);
-        checkCompileErrors(fragmentShader, "FRAGMENT");
 
         shaderProgram = GL20.glCreateProgram();
         GL20.glAttachShader(shaderProgram, vertexShader);
         GL20.glAttachShader(shaderProgram, fragmentShader);
         GL20.glLinkProgram(shaderProgram);
-        checkCompileErrors(shaderProgram, "PROGRAM");
 
         GL20.glDeleteShader(vertexShader);
         GL20.glDeleteShader(fragmentShader);
@@ -56,12 +69,11 @@ public class RenderSystemBridge {
         quadVAO = GL30.glGenVertexArrays();
         GL30.glBindVertexArray(quadVAO);
 
-        // Fullscreen Quad (-1 to 1)
         float[] vertices = {
-            -1.0f,  1.0f, 0.0f, // Top Left
-            -1.0f, -1.0f, 0.0f, // Bottom Left
-             1.0f, -1.0f, 0.0f, // Bottom Right
-             1.0f,  1.0f, 0.0f  // Top Right
+            -1.0f,  1.0f, 0.0f, 
+            -1.0f, -1.0f, 0.0f, 
+             1.0f, -1.0f, 0.0f, 
+             1.0f,  1.0f, 0.0f  
         };
 
         FloatBuffer buffer = MemoryUtil.memAllocFloat(vertices.length);
@@ -72,56 +84,52 @@ public class RenderSystemBridge {
         GL15.glBufferData(GL15.GL_ARRAY_BUFFER, buffer, GL15.GL_STATIC_DRAW);
         MemoryUtil.memFree(buffer);
 
-        // Position Attribute (Loc 0)
         GL20.glVertexAttribPointer(0, 3, GL11.GL_FLOAT, false, 3 * Float.BYTES, 0);
         GL20.glEnableVertexAttribArray(0);
 
+        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
         GL30.glBindVertexArray(0);
+        
         initialized = true;
     }
 
-    private static void checkCompileErrors(int shader, String type) {
-        if (!type.equals("PROGRAM")) {
-            int success = GL20.glGetShaderi(shader, GL20.GL_COMPILE_STATUS);
-            if (success == 0) {
-                VulkanRTMod.LOGGER.error("Shader Error (" + type + "): " + GL20.glGetShaderInfoLog(shader));
-            }
-        } else {
-            int success = GL20.glGetProgrami(shader, GL20.GL_LINK_STATUS);
-            if (success == 0) {
-                VulkanRTMod.LOGGER.error("Shader Link Error: " + GL20.glGetProgramInfoLog(shader));
-            }
-        }
-    }
-
-    public static void renderOverlay() {
+    public static void renderOverlay(MinecraftClient client) {
         init();
 
-        // 1. Force Disable EVERYTHING that might hide the quad
+        // 1. Bind Window Framebuffer
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
+
+        // 2. Disable Tests
         GL11.glDisable(GL11.GL_DEPTH_TEST);
         GL11.glDisable(GL11.GL_CULL_FACE);
-        GL11.glDisable(GL11.GL_BLEND); // Disable blend to ensure full opacity
-        GL11.glColorMask(true, true, true, true); // Ensure we can write to color buffer
-
-        // 2. Use Debug Shader (Solid Red)
-        GL20.glUseProgram(shaderProgram);
-
-        // 3. Viewport PIP
-        int[] viewport = new int[4];
-        GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
-        GL11.glViewport(10, viewport[3] - 180 - 10, 320, 180);
-
-        // 4. Draw
-        GL30.glBindVertexArray(quadVAO);
-        GL11.glDrawArrays(GL11.GL_TRIANGLE_FAN, 0, 4);
-        GL30.glBindVertexArray(0);
-
-        // 5. Restore
-        GL11.glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-        GL20.glUseProgram(0);
+        GL11.glDisable(GL11.GL_SCISSOR_TEST); 
+        GL11.glDisable(GL11.GL_BLEND);
+        GL11.glColorMask(true, true, true, true);
         
-        // Re-enable defaults
-        GL11.glEnable(GL11.GL_DEPTH_TEST);
-        GL11.glEnable(GL11.GL_CULL_FACE);
+        GL20.glUseProgram(shaderProgram);
+        GL30.glBindVertexArray(quadVAO);
+        
+        // 3. Bind Texture
+        GL13.glActiveTexture(GL13.GL_TEXTURE0); // Corrected to GL13
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, SharedTextureManager.getGlTextureId());
+        GL20.glUniform1i(GL20.glGetUniformLocation(shaderProgram, "screenTexture"), 0);
+        
+        // 4. Set Viewport & Scissor (Top Left Box)
+        if (client.getWindow() != null) {
+            int winW = client.getWindow().getFramebufferWidth();
+            int winH = client.getWindow().getFramebufferHeight();
+            GL11.glViewport(0, 0, winW, winH);
+
+            GL11.glEnable(GL11.GL_SCISSOR_TEST);
+            GL11.glScissor(0, winH - 300, 300, 300); // 300x300 box
+            
+            GL11.glDrawArrays(GL11.GL_TRIANGLE_FAN, 0, 4);
+        }
+
+        // 5. Cleanup
+        GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        GL30.glBindVertexArray(0);
+        GL20.glUseProgram(0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
     }
 }

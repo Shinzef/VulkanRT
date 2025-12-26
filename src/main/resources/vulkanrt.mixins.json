@@ -3,7 +3,9 @@
   "package": "com.vulkanrt.mixin",
   "compatibilityLevel": "JAVA_17",
   "mixins": [
+    "MixinWindow",
     "MixinGameRenderer",
+    "MixinInGameHud",
     "WorldRendererMixin",
     "sodium.MixinChunkBuilderMeshingTask",
     "sodium.MixinRenderSection"

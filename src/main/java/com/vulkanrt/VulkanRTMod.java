@@ -1,193 +1,319 @@
 package com.vulkanrt;
 
-import com.vulkanrt.sys.AccelerationStructureManager;
-import com.vulkanrt.sys.GeometryManager;
 import com.vulkanrt.sys.RayTracingPipeline;
 import com.vulkanrt.sys.SharedTextureManager;
-import com.vulkanrt.sys.SyncManager;
-import net.fabricmc.api.ModInitializer;
+import net.fabricmc.api.ClientModInitializer;
+import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.lwjgl.PointerBuffer;
-import org.lwjgl.system.MemoryUtil;
-import org.lwjgl.system.JNI;
-import org.lwjgl.vulkan.*;
-
 import java.nio.IntBuffer;
-import java.nio.FloatBuffer;
+import java.nio.LongBuffer;
+import java.util.HashSet;
+import java.util.Set;
 
+import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
-import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
-import static org.lwjgl.vulkan.KHRRayQuery.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
 import static org.lwjgl.vulkan.KHRExternalMemoryCapabilities.*;
-import static org.lwjgl.vulkan.KHRExternalSemaphoreCapabilities.*;
+import static org.lwjgl.vulkan.KHRExternalMemory.*;
+import static org.lwjgl.vulkan.KHRExternalMemoryWin32.*;
+import static org.lwjgl.vulkan.EXTDebugUtils.*;
 
-public class VulkanRTMod implements ModInitializer {
+public class VulkanRTMod implements ClientModInitializer {
     public static final String MOD_ID = "vulkanrt";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
-
+    
     private static VulkanRTMod instance;
     
-    // RAW HANDLES
-    private long vkInstanceHandle = 0L;
-    private long vkPhysicalDeviceHandle = 0L;
-    private long vkDeviceHandle = 0L;
+    // Vulkan Handles
+    private VkInstance vkInstance;
+    private VkDevice vkDevice;
+    private VkPhysicalDevice vkPhysicalDevice;
+    private VkQueue computeQueue;
+    private long commandPool;
+    private VkCommandBuffer commandBuffer;
     
-    private SyncManager syncManager;
-    private GeometryManager geometryManager;
-    private AccelerationStructureManager asManager;
-    private RayTracingPipeline rtPipeline;
+    // Managers
     private SharedTextureManager textureManager;
+    private RayTracingPipeline rtPipeline;
     
+    // State
+    private int queueFamilyIndex = -1;
     private boolean initialized = false;
 
     @Override
-    public void onInitialize() {
+    public void onInitializeClient() {
         instance = this;
-        LOGGER.info("[VulkanRT] Mod Loaded. Waiting for render...");
+        LOGGER.info("[VulkanRT] Initializing Backend...");
+        
+        try {
+             initVulkan();
+             initialized = true;
+        } catch (Exception e) {
+             LOGGER.error("[VulkanRT] FATAL: Failed to initialize Vulkan backend", e);
+             initialized = false;
+        }
     }
-
-    public static VulkanRTMod getInstance() { return instance; }
     
-    public GeometryManager getGeometryManager() { return geometryManager; }
-    public AccelerationStructureManager getAccelerationStructureManager() { return asManager; }
-    public SharedTextureManager getTextureManager() { return textureManager; }
-    public long getPhysicalDevice() { return vkPhysicalDeviceHandle; } 
-
-    // Called from MixinGameRenderer every frame
-    public void renderTick() {
-        if (initialized && rtPipeline != null) {
-            // Dispatch Ray Tracing
-            // Hardcoded size for POC (should match window size)
-            rtPipeline.dispatch(1920, 1080);
-        }
+    public static VulkanRTMod getInstance() {
+        return instance;
     }
-
-    public void updateDepthTexture(int glTextureId) {
-        if (!initialized) {
-            try {
-                LOGGER.info("[VulkanRT] Initializing Backend...");
-                initVulkan();
-                initialized = true;
-                
-                if (syncManager != null) {
-                    LOGGER.info("[VulkanRT] Backend Initialized. Handshake test skipped.");
-                }
-                
-            } catch (Throwable t) {
-                LOGGER.error("[VulkanRT] FATAL: Init failed!", t);
-                return;
-            }
-        }
+    
+    public SharedTextureManager getTextureManager() {
+        return textureManager;
     }
+    
+    // --- Initialization Logic ---
 
     private void initVulkan() {
-        // --- 1. INSTANCE & EXTENSIONS ---
-        PointerBuffer instanceExtensions = MemoryUtil.memAllocPointer(2);
-        instanceExtensions.put(MemoryUtil.memUTF8(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME));
-        instanceExtensions.put(MemoryUtil.memUTF8(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME));
-        instanceExtensions.flip();
+        try (MemoryStack stack = stackPush()) {
+            // 1. Create Instance
+            createInstance(stack);
+            
+            // 2. Pick Physical Device
+            pickPhysicalDevice(stack);
 
-        VkInstanceCreateInfo instanceInfo = VkInstanceCreateInfo.calloc();
-        instanceInfo.sType(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
-        instanceInfo.ppEnabledExtensionNames(instanceExtensions);
-        
-        VkApplicationInfo appInfo = VkApplicationInfo.calloc();
+            // 3. Find Queue Family
+            findQueueFamily();
+
+            // 4. Create Logical Device
+            createLogicalDevice(stack);
+            
+            // 5. Get Queue
+            PointerBuffer pQueue = stack.mallocPointer(1);
+            vkGetDeviceQueue(vkDevice, queueFamilyIndex, 0, pQueue);
+            computeQueue = new VkQueue(pQueue.get(0), vkDevice);
+            
+            // 6. Create Command Pool
+            createCommandPool(stack);
+            
+            // 7. Create Command Buffer
+            createCommandBuffer(stack);
+            
+            // 8. Initialize Sub-Systems
+            LOGGER.info("[VulkanRT] Initializing Managers...");
+            textureManager = new SharedTextureManager(vkDevice.address(), vkPhysicalDevice.address());
+            rtPipeline = new RayTracingPipeline(vkDevice);
+            
+            // 9. Initial Resource Creation
+            // Create a 1080p texture by default. This should match the window size eventually.
+            textureManager.createSharedTexture(1920, 1080);
+            
+            // 10. Init Pipeline (Compiles Shader)
+            rtPipeline.init();
+            
+            // 11. Bind Texture to Pipeline
+            rtPipeline.updateDescriptorSets(textureManager);
+            
+            LOGGER.info("[VulkanRT] Backend Initialized Successfully.");
+        }
+    }
+    
+    private void createInstance(MemoryStack stack) {
+        VkApplicationInfo appInfo = VkApplicationInfo.calloc(stack);
         appInfo.sType(VK_STRUCTURE_TYPE_APPLICATION_INFO);
-        appInfo.apiVersion(VK_MAKE_VERSION(1, 2, 0));
-        instanceInfo.pApplicationInfo(appInfo);
+        appInfo.pApplicationName(stack.UTF8("VulkanRT"));
+        appInfo.apiVersion(VK_API_VERSION_1_2);
 
-        PointerBuffer pInstance = MemoryUtil.memAllocPointer(1);
-        if (vkCreateInstance(instanceInfo, null, pInstance) != VK_SUCCESS) {
-            throw new RuntimeException("Instance creation failed");
+        VkInstanceCreateInfo createInfo = VkInstanceCreateInfo.calloc(stack);
+        createInfo.sType(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
+        createInfo.pApplicationInfo(appInfo);
+        
+        // Required Extensions for Interop
+        Set<String> requiredExtensions = new HashSet<>();
+        requiredExtensions.add(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
+        requiredExtensions.add(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+        // requiredExtensions.add(VK_EXT_DEBUG_UTILS_EXTENSION_NAME); // Optional: Enable for better logs
+
+        PointerBuffer ppEnabledExtensionNames = stack.mallocPointer(requiredExtensions.size());
+        for (String ext : requiredExtensions) ppEnabledExtensionNames.put(stack.UTF8(ext));
+        ppEnabledExtensionNames.flip();
+        createInfo.ppEnabledExtensionNames(ppEnabledExtensionNames);
+        
+        // Validation Layers (disable for release)
+        // String[] layers = { "VK_LAYER_KHRONOS_validation" };
+        // createInfo.ppEnabledLayerNames(asPointerBuffer(stack, layers));
+
+        PointerBuffer pInstance = stack.mallocPointer(1);
+        if (vkCreateInstance(createInfo, null, pInstance) != VK_SUCCESS) {
+            throw new RuntimeException("Failed to create Vulkan instance");
         }
-        this.vkInstanceHandle = pInstance.get(0);
+        vkInstance = new VkInstance(pInstance.get(0), createInfo);
+    }
+    
+    private void pickPhysicalDevice(MemoryStack stack) {
+        IntBuffer pCount = stack.mallocInt(1);
+        vkEnumeratePhysicalDevices(vkInstance, pCount, null);
+        if (pCount.get(0) == 0) throw new RuntimeException("No GPU found with Vulkan support");
         
-        // --- 2. PHYSICAL DEVICE ---
-        long getPhysDevAddr = VK.getFunctionProvider().getFunctionAddress("vkEnumeratePhysicalDevices");
-        if (getPhysDevAddr == 0L) throw new RuntimeException("Could not find vkEnumeratePhysicalDevices");
-
-        IntBuffer pCount = MemoryUtil.memAllocInt(1);
-        JNI.callPPPI(vkInstanceHandle, MemoryUtil.memAddress(pCount), 0L, getPhysDevAddr);
-        int count = pCount.get(0);
+        PointerBuffer pPhysicalDevices = stack.mallocPointer(pCount.get(0));
+        vkEnumeratePhysicalDevices(vkInstance, pCount, pPhysicalDevices);
         
-        if (count == 0) throw new RuntimeException("No GPUs found");
-        
-        PointerBuffer pDevices = MemoryUtil.memAllocPointer(count);
-        JNI.callPPPI(vkInstanceHandle, MemoryUtil.memAddress(pCount), MemoryUtil.memAddress(pDevices), getPhysDevAddr);
-        this.vkPhysicalDeviceHandle = pDevices.get(0);
-        
-        // --- 3. LOGICAL DEVICE ---
-        PointerBuffer deviceExtensions = MemoryUtil.memAllocPointer(8);
-        deviceExtensions.put(MemoryUtil.memUTF8("VK_KHR_external_memory"));
-        deviceExtensions.put(MemoryUtil.memUTF8("VK_KHR_external_memory_win32"));
-        deviceExtensions.put(MemoryUtil.memUTF8("VK_KHR_external_semaphore"));
-        deviceExtensions.put(MemoryUtil.memUTF8("VK_KHR_external_semaphore_win32"));
-        deviceExtensions.put(MemoryUtil.memUTF8("VK_KHR_acceleration_structure"));
-        deviceExtensions.put(MemoryUtil.memUTF8("VK_KHR_deferred_host_operations"));
-        deviceExtensions.put(MemoryUtil.memUTF8("VK_KHR_ray_query"));
-        deviceExtensions.put(MemoryUtil.memUTF8("VK_KHR_buffer_device_address"));
-        deviceExtensions.flip();
-        
-        VkDeviceQueueCreateInfo queueInfo = VkDeviceQueueCreateInfo.calloc();
-        queueInfo.sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
-        queueInfo.queueFamilyIndex(0);
-        FloatBuffer pPriorities = MemoryUtil.memAllocFloat(1).put(0, 1.0f);
-        queueInfo.pQueuePriorities(pPriorities);
-        
-        VkPhysicalDeviceVulkan12Features vk12Features = VkPhysicalDeviceVulkan12Features.calloc();
-        vk12Features.sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
-        vk12Features.bufferDeviceAddress(true);
-        
-        VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures = VkPhysicalDeviceAccelerationStructureFeaturesKHR.calloc();
-        asFeatures.sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR);
-        asFeatures.accelerationStructure(true);
-        asFeatures.pNext(vk12Features.address());
-
-        VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures = VkPhysicalDeviceRayQueryFeaturesKHR.calloc();
-        rayQueryFeatures.sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR);
-        rayQueryFeatures.rayQuery(true);
-        rayQueryFeatures.pNext(asFeatures.address());
-        
-        VkDeviceCreateInfo deviceInfo = VkDeviceCreateInfo.calloc();
-        deviceInfo.sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
-        deviceInfo.pQueueCreateInfos(VkDeviceQueueCreateInfo.calloc(1).put(0, queueInfo));
-        deviceInfo.ppEnabledExtensionNames(deviceExtensions);
-        deviceInfo.pNext(rayQueryFeatures.address());
-        
-        PointerBuffer pDevice = MemoryUtil.memAllocPointer(1);
-        long vkCreateDeviceAddr = VK.getFunctionProvider().getFunctionAddress("vkCreateDevice");
-
-        int result = JNI.callPPPPI(vkPhysicalDeviceHandle, deviceInfo.address(), 0L, MemoryUtil.memAddress(pDevice), vkCreateDeviceAddr);
-        
-        if (result != VK_SUCCESS) throw new RuntimeException("Logical Device creation failed. Code: " + result);
-        this.vkDeviceHandle = pDevice.get(0);
-
-        LOGGER.info("[VulkanRT] Logical Device Created: " + vkDeviceHandle);
-        
-        // --- 4. INIT MANAGERS ---
-        this.syncManager = new SyncManager(vkDeviceHandle);
-        this.geometryManager = new GeometryManager(vkDeviceHandle, vkPhysicalDeviceHandle);
-        this.asManager = new AccelerationStructureManager(vkInstanceHandle, vkDeviceHandle, vkPhysicalDeviceHandle);
-        
-        this.textureManager = new SharedTextureManager(vkDeviceHandle, vkPhysicalDeviceHandle);
-        // Create initial texture (e.g. 1080p)
-        this.textureManager.createSharedTexture(1920, 1080);
-        
-        // Initialize RT Pipeline
-        try {
-            this.rtPipeline = new RayTracingPipeline(vkDeviceHandle);
-        } catch (Throwable t) {
-            LOGGER.error("Failed to create Ray Tracing Pipeline (Shaderc missing?). RT disabled.", t);
+        // Just pick the first discrete GPU or the first available one
+        vkPhysicalDevice = new VkPhysicalDevice(pPhysicalDevices.get(0), vkInstance);
+    }
+    
+    private void findQueueFamily() {
+        try (MemoryStack stack = stackPush()) {
+            IntBuffer pQueueFamilyPropertyCount = stack.mallocInt(1);
+            vkGetPhysicalDeviceQueueFamilyProperties(vkPhysicalDevice, pQueueFamilyPropertyCount, null);
+            
+            VkQueueFamilyProperties.Buffer queueProps = VkQueueFamilyProperties.malloc(pQueueFamilyPropertyCount.get(0), stack);
+            vkGetPhysicalDeviceQueueFamilyProperties(vkPhysicalDevice, pQueueFamilyPropertyCount, queueProps);
+            
+            for (int i = 0; i < queueProps.capacity(); i++) {
+                if ((queueProps.get(i).queueFlags() & VK_QUEUE_COMPUTE_BIT) != 0) {
+                    queueFamilyIndex = i;
+                    return;
+                }
+            }
+            throw new RuntimeException("No Compute Queue found");
         }
+    }
+    
+    private void createLogicalDevice(MemoryStack stack) {
+        VkDeviceQueueCreateInfo.Buffer queueCreateInfo = VkDeviceQueueCreateInfo.calloc(1, stack);
+        queueCreateInfo.sType(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
+        queueCreateInfo.queueFamilyIndex(queueFamilyIndex);
+        queueCreateInfo.pQueuePriorities(stack.floats(1.0f));
+
+        VkDeviceCreateInfo deviceCreateInfo = VkDeviceCreateInfo.calloc(stack);
+        deviceCreateInfo.sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+        deviceCreateInfo.pQueueCreateInfos(queueCreateInfo);
         
-        MemoryUtil.memFree(instanceExtensions);
-        MemoryUtil.memFree(deviceExtensions);
-        MemoryUtil.memFree(pPriorities);
-        rayQueryFeatures.free();
-        asFeatures.free();
-        vk12Features.free();
+        // Device Extensions for Interop
+        Set<String> deviceExtensions = new HashSet<>();
+        deviceExtensions.add(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+        // Assuming Windows for now, should check OS
+        deviceExtensions.add(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME); 
+        
+        PointerBuffer ppEnabledExtensionNames = stack.mallocPointer(deviceExtensions.size());
+        for (String ext : deviceExtensions) ppEnabledExtensionNames.put(stack.UTF8(ext));
+        ppEnabledExtensionNames.flip();
+        deviceCreateInfo.ppEnabledExtensionNames(ppEnabledExtensionNames);
+        
+        PointerBuffer pDevice = stack.mallocPointer(1);
+        if (vkCreateDevice(vkPhysicalDevice, deviceCreateInfo, null, pDevice) != VK_SUCCESS) {
+            throw new RuntimeException("Failed to create logical device");
+        }
+        vkDevice = new VkDevice(pDevice.get(0), vkPhysicalDevice, deviceCreateInfo);
+    }
+    
+    private void createCommandPool(MemoryStack stack) {
+        VkCommandPoolCreateInfo poolInfo = VkCommandPoolCreateInfo.calloc(stack);
+        poolInfo.sType(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+        poolInfo.queueFamilyIndex(queueFamilyIndex);
+        poolInfo.flags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
+        
+        LongBuffer pCommandPool = stack.mallocLong(1);
+        if (vkCreateCommandPool(vkDevice, poolInfo, null, pCommandPool) != VK_SUCCESS) {
+            throw new RuntimeException("Failed to create command pool");
+        }
+        commandPool = pCommandPool.get(0);
+    }
+    
+    private void createCommandBuffer(MemoryStack stack) {
+        VkCommandBufferAllocateInfo allocInfo = VkCommandBufferAllocateInfo.calloc(stack);
+        allocInfo.sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        allocInfo.commandPool(commandPool);
+        allocInfo.level(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        allocInfo.commandBufferCount(1);
+        
+        PointerBuffer pCommandBuffer = stack.mallocPointer(1);
+        if (vkAllocateCommandBuffers(vkDevice, allocInfo, pCommandBuffer) != VK_SUCCESS) {
+            throw new RuntimeException("Failed to allocate command buffer");
+        }
+        commandBuffer = new VkCommandBuffer(pCommandBuffer.get(0), vkDevice);
+    }
+
+    // --- Render Loop ---
+
+    public void renderTick() {
+        if (!initialized || vkDevice == null || rtPipeline == null) return;
+
+        try (MemoryStack stack = stackPush()) {
+            // 1. Begin Recording
+            VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack);
+            beginInfo.sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+            beginInfo.flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+            
+            vkBeginCommandBuffer(commandBuffer, beginInfo);
+            
+            long imageHandle = textureManager.getVulkanImage();
+            
+            // 2. Barrier: Prepare Image for Compute Write (General)
+            // Transition from Undefined (or previous) to General
+            VkImageMemoryBarrier.Buffer barrierToCompute = VkImageMemoryBarrier.calloc(1, stack);
+            barrierToCompute.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+            barrierToCompute.oldLayout(VK_IMAGE_LAYOUT_UNDEFINED); 
+            barrierToCompute.newLayout(VK_IMAGE_LAYOUT_GENERAL);
+            barrierToCompute.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            barrierToCompute.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            barrierToCompute.image(imageHandle);
+            barrierToCompute.subresourceRange().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
+            barrierToCompute.subresourceRange().baseMipLevel(0);
+            barrierToCompute.subresourceRange().levelCount(1);
+            barrierToCompute.subresourceRange().baseArrayLayer(0);
+            barrierToCompute.subresourceRange().layerCount(1);
+            barrierToCompute.srcAccessMask(0);
+            barrierToCompute.dstAccessMask(VK_ACCESS_SHADER_WRITE_BIT);
+            
+            vkCmdPipelineBarrier(commandBuffer,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                null,
+                null,
+                barrierToCompute
+            );
+            
+            // 3. Dispatch Compute Shader
+            // Assumes 1920x1080 for now, should match window size
+            rtPipeline.dispatch(commandBuffer, 1920, 1080);
+            
+            // 4. Barrier: Make writes visible
+            // We keep it in GENERAL layout because OpenGL might need it that way for external import,
+            // or we could transition to TRANSFER_SRC_OPTIMAL depending on the GL import method.
+            // GENERAL is usually safest for interop if supported.
+            VkImageMemoryBarrier.Buffer barrierFromCompute = VkImageMemoryBarrier.calloc(1, stack);
+            barrierFromCompute.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+            barrierFromCompute.oldLayout(VK_IMAGE_LAYOUT_GENERAL);
+            barrierFromCompute.newLayout(VK_IMAGE_LAYOUT_GENERAL); 
+            barrierFromCompute.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            barrierFromCompute.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            barrierFromCompute.image(imageHandle);
+            barrierFromCompute.subresourceRange().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
+            barrierFromCompute.subresourceRange().baseMipLevel(0);
+            barrierFromCompute.subresourceRange().levelCount(1);
+            barrierFromCompute.subresourceRange().baseArrayLayer(0);
+            barrierFromCompute.subresourceRange().layerCount(1);
+            barrierFromCompute.srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT);
+            barrierFromCompute.dstAccessMask(VK_ACCESS_MEMORY_READ_BIT); // Make available to external memory read
+
+            vkCmdPipelineBarrier(commandBuffer,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0,
+                null,
+                null,
+                barrierFromCompute
+            );
+
+            // 5. Submit Work
+            vkEndCommandBuffer(commandBuffer);
+            
+            VkSubmitInfo.Buffer submitInfo = VkSubmitInfo.calloc(1, stack);
+            submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+            submitInfo.pCommandBuffers(stack.pointers(commandBuffer));
+            
+            vkQueueSubmit(computeQueue, submitInfo, VK_NULL_HANDLE);
+            
+            // 6. Hard Sync (Wait for GPU to finish before letting Java continue)
+            // This prevents the frame from advancing until the compute shader is done.
+            // Essential for avoiding race conditions with the GL overlay.
+            vkQueueWaitIdle(computeQueue);
+        }
     }
 }

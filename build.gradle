@@ -1,13 +1,13 @@
 plugins {
-	id 'fabric-loom' version '1.14-SNAPSHOT'
-	id 'maven-publish'
+    id 'fabric-loom' version '1.14-SNAPSHOT'
+    id 'maven-publish'
 }
 
 version = project.mod_version
 group = project.maven_group
 
 base {
-	archivesName = project.archives_base_name
+    archivesName = project.archives_base_name
 }
 
 repositories {
@@ -17,50 +17,70 @@ repositories {
         name = "Modrinth"
         url = "https://api.modrinth.com/maven"
     }
+    // Add anarres/douira repos if needed, but Maven Central usually has them.
+}
+
+loom {
+    runs {
+        client {
+            // Increase LWJGL stack size to fix the "Out of stack space" crash
+            vmArg "-Dorg.lwjgl.system.stackSize=512"
+        }
+    }
 }
 
 dependencies {
-	// Standard Fabric Setup
-	minecraft "com.mojang:minecraft:${project.minecraft_version}"
-	mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
-	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    // Standard Fabric Setup
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
 
-	// Sodium
+    // Sodium
     modImplementation "maven.modrinth:sodium:mc1.21.11-0.8.1-fabric"
     
     // Iris
     modImplementation "maven.modrinth:iris:1.10.3+1.21.11-fabric"
 
-	// Minecraft ships LWJGL, but often excludes the Vulkan specific jars.
-	// We force them into the runtime.
-	implementation "org.lwjgl:lwjgl-vulkan:3.3.3"
-	implementation "org.lwjgl:lwjgl-shaderc:3.3.3" 
-
-	// ShaderRC
-	implementation "org.lwjgl:lwjgl-shaderc:3.3.3"
+    // LWJGL / Vulkan / Shaderc Setup
+    implementation "org.lwjgl:lwjgl-vulkan:3.3.3"
+    implementation "org.lwjgl:lwjgl-shaderc:3.3.3" 
     implementation "org.lwjgl:lwjgl-shaderc:3.3.3:natives-windows"
+
+    // --- FIXING DEPENDENCY HELL ---
+    
+    // 1. Comment out manual 'jcpp' and 'glsl-transformer' first. 
+    //    Ideally, Iris's mod jar or maven metadata should provide these.
+    //    If you get "NoClassDefFoundError" again, UNCOMMENT them but change the version.
+    
+    // implementation "org.anarres:jcpp:1.4.14" 
+    // implementation "io.github.douira:glsl-transformer:2.0.0-pre13" 
+
+    // TRY THIS INSTEAD if the above are needed:
+    // Iris 1.7+ often embeds a shaded version or requires specific ones.
+    // If you crash with "NoClassDefFoundError", try version 2.0.0-pre12
+    // implementation "io.github.douira:glsl-transformer:2.0.0-pre12"
 }
 
 processResources {
-	inputs.property "version", project.version
-	filesMatching("fabric.mod.json") {
-		expand "version": project.version
-	}
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") {
+        expand "version": project.version
+    }
 }
 
 tasks.withType(JavaCompile).configureEach {
-	it.options.release = 21
+    it.options.release = 21
 }
 
 java {
-	withSourcesJar()
-	sourceCompatibility = JavaVersion.VERSION_21
-	targetCompatibility = JavaVersion.VERSION_21
+    withSourcesJar()
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
 }
 
 jar {
-	from("LICENSE") {
-		rename { "${it}_${project.base.archivesName.get()}" }
-	}
+    from("LICENSE") {
+        rename { "${it}_${project.base.archivesName.get()}" }
+    }
 }

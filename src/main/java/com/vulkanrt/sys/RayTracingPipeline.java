@@ -12,7 +12,8 @@ import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.util.shaderc.Shaderc.shaderc_compute_shader;
 
 public class RayTracingPipeline {
-    private final long device;
+    private final long deviceHandle;
+    private final VkDevice deviceWrapper; // Safe Wrapper
     
     private long pipeline;
     private long pipelineLayout;
@@ -21,10 +22,11 @@ public class RayTracingPipeline {
     private long descriptorSet;
     
     private long commandPool;
-    private VkCommandBuffer commandBuffer; // Keep object for VK10 calls
-    private long queue; 
+    private VkCommandBuffer commandBuffer; // Wrapper Object
+    private long queueHandle; 
+    private VkQueue queueWrapper;
     
-    // Core Function Pointers (Only keeping ones we use via JNI for creation)
+    // Core Pointers
     private final long vkCreateShaderModuleAddr;
     private final long vkCreateDescriptorSetLayoutAddr;
     private final long vkCreatePipelineLayoutAddr;
@@ -36,41 +38,85 @@ public class RayTracingPipeline {
     private final long vkCreateCommandPoolAddr;
     private final long vkAllocateCommandBuffersAddr;
     
-    // Cleanup Pointers
+    private final long vkBeginCommandBufferAddr;
+    private final long vkEndCommandBufferAddr;
+    
     private final long vkDestroyPipelineAddr;
     private final long vkDestroyPipelineLayoutAddr;
     private final long vkDestroyDescriptorSetLayoutAddr;
     private final long vkDestroyDescriptorPoolAddr;
     private final long vkDestroyCommandPoolAddr;
+    
+    private final long vkQueueSubmitAddr;
+    private final long vkQueueWaitIdleAddr;
 
-    public RayTracingPipeline(long device) {
-        this.device = device;
+    public RayTracingPipeline(long instanceHandle, long physicalDeviceHandle, long deviceHandle) {
+        this.deviceHandle = deviceHandle;
         
         long getProcAddr = VK.getFunctionProvider().getFunctionAddress("vkGetDeviceProcAddr");
         
-        // Load Pointers
-        this.vkCreateShaderModuleAddr = getFunc(device, getProcAddr, "vkCreateShaderModule");
-        this.vkCreateDescriptorSetLayoutAddr = getFunc(device, getProcAddr, "vkCreateDescriptorSetLayout");
-        this.vkCreatePipelineLayoutAddr = getFunc(device, getProcAddr, "vkCreatePipelineLayout");
-        this.vkCreateComputePipelinesAddr = getFunc(device, getProcAddr, "vkCreateComputePipelines");
-        this.vkDestroyShaderModuleAddr = getFunc(device, getProcAddr, "vkDestroyShaderModule");
-        this.vkCreateDescriptorPoolAddr = getFunc(device, getProcAddr, "vkCreateDescriptorPool");
-        this.vkAllocateDescriptorSetsAddr = getFunc(device, getProcAddr, "vkAllocateDescriptorSets");
-        this.vkUpdateDescriptorSetsAddr = getFunc(device, getProcAddr, "vkUpdateDescriptorSets");
-        this.vkCreateCommandPoolAddr = getFunc(device, getProcAddr, "vkCreateCommandPool");
-        this.vkAllocateCommandBuffersAddr = getFunc(device, getProcAddr, "vkAllocateCommandBuffers");
+        // --- SAFE WRAPPER CONSTRUCTION ---
+        // We allocate dummy structs on the heap. They must be freed later or let GC/Leak handle them (since this is 1-time init).
+        // Using calloc ensures they are zeroed.
         
-        this.vkDestroyPipelineAddr = getFunc(device, getProcAddr, "vkDestroyPipeline");
-        this.vkDestroyPipelineLayoutAddr = getFunc(device, getProcAddr, "vkDestroyPipelineLayout");
-        this.vkDestroyDescriptorSetLayoutAddr = getFunc(device, getProcAddr, "vkDestroyDescriptorSetLayout");
-        this.vkDestroyDescriptorPoolAddr = getFunc(device, getProcAddr, "vkDestroyDescriptorPool");
-        this.vkDestroyCommandPoolAddr = getFunc(device, getProcAddr, "vkDestroyCommandPool");
+        // 1. Dummy Instance CI
+        VkInstanceCreateInfo dummyInstanceInfo = VkInstanceCreateInfo.calloc();
+        dummyInstanceInfo.sType(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
         
-        // Get Queue (Family 0)
-        long vkGetDeviceQueueAddr = getFunc(device, getProcAddr, "vkGetDeviceQueue");
+        VkApplicationInfo dummyApp = VkApplicationInfo.calloc();
+        dummyApp.sType(VK_STRUCTURE_TYPE_APPLICATION_INFO);
+        dummyApp.apiVersion(VK_MAKE_VERSION(1, 2, 0));
+        dummyInstanceInfo.pApplicationInfo(dummyApp);
+        
+        // Create Instance Wrapper
+        VkInstance instanceWrapper = new VkInstance(instanceHandle, dummyInstanceInfo);
+        
+        // 2. Dummy Device CI
+        VkDeviceCreateInfo dummyInfo = VkDeviceCreateInfo.calloc();
+        dummyInfo.sType(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+        
+        // Create Physical Device Wrapper
+        VkPhysicalDevice safePhys = new VkPhysicalDevice(physicalDeviceHandle, instanceWrapper);
+        
+        // Create Device Wrapper
+        this.deviceWrapper = new VkDevice(deviceHandle, safePhys, dummyInfo);
+        
+        // Free dummies
+        dummyApp.free();
+        dummyInstanceInfo.free();
+        dummyInfo.free();
+        
+        // Load Pointers (JNI still useful for creation)
+        this.vkCreateShaderModuleAddr = getFunc(deviceHandle, getProcAddr, "vkCreateShaderModule");
+        this.vkCreateDescriptorSetLayoutAddr = getFunc(deviceHandle, getProcAddr, "vkCreateDescriptorSetLayout");
+        this.vkCreatePipelineLayoutAddr = getFunc(deviceHandle, getProcAddr, "vkCreatePipelineLayout");
+        this.vkCreateComputePipelinesAddr = getFunc(deviceHandle, getProcAddr, "vkCreateComputePipelines");
+        this.vkDestroyShaderModuleAddr = getFunc(deviceHandle, getProcAddr, "vkDestroyShaderModule");
+        this.vkCreateDescriptorPoolAddr = getFunc(deviceHandle, getProcAddr, "vkCreateDescriptorPool");
+        this.vkAllocateDescriptorSetsAddr = getFunc(deviceHandle, getProcAddr, "vkAllocateDescriptorSets");
+        this.vkUpdateDescriptorSetsAddr = getFunc(deviceHandle, getProcAddr, "vkUpdateDescriptorSets");
+        this.vkCreateCommandPoolAddr = getFunc(deviceHandle, getProcAddr, "vkCreateCommandPool");
+        this.vkAllocateCommandBuffersAddr = getFunc(deviceHandle, getProcAddr, "vkAllocateCommandBuffers");
+        
+        this.vkBeginCommandBufferAddr = getFunc(deviceHandle, getProcAddr, "vkBeginCommandBuffer");
+        this.vkEndCommandBufferAddr = getFunc(deviceHandle, getProcAddr, "vkEndCommandBuffer");
+        
+        this.vkDestroyPipelineAddr = getFunc(deviceHandle, getProcAddr, "vkDestroyPipeline");
+        this.vkDestroyPipelineLayoutAddr = getFunc(deviceHandle, getProcAddr, "vkDestroyPipelineLayout");
+        this.vkDestroyDescriptorSetLayoutAddr = getFunc(deviceHandle, getProcAddr, "vkDestroyDescriptorSetLayout");
+        this.vkDestroyDescriptorPoolAddr = getFunc(deviceHandle, getProcAddr, "vkDestroyDescriptorPool");
+        this.vkDestroyCommandPoolAddr = getFunc(deviceHandle, getProcAddr, "vkDestroyCommandPool");
+        
+        this.vkQueueSubmitAddr = getFunc(deviceHandle, getProcAddr, "vkQueueSubmit");
+        this.vkQueueWaitIdleAddr = getFunc(deviceHandle, getProcAddr, "vkQueueWaitIdle");
+        
+        // Get Queue
         PointerBuffer pQueue = MemoryUtil.memAllocPointer(1);
-        JNI.callPPPPV(device, 0L, 0L, MemoryUtil.memAddress(pQueue), vkGetDeviceQueueAddr);
-        this.queue = pQueue.get(0);
+        long vkGetDeviceQueueAddr = getFunc(deviceHandle, getProcAddr, "vkGetDeviceQueue");
+        JNI.callPPPPV(deviceHandle, 0L, 0L, MemoryUtil.memAddress(pQueue), vkGetDeviceQueueAddr);
+        this.queueHandle = pQueue.get(0);
+        // Wrap Queue
+        this.queueWrapper = new VkQueue(queueHandle, deviceWrapper);
         MemoryUtil.memFree(pQueue);
 
         createPipeline();
@@ -102,7 +148,7 @@ public class RayTracingPipeline {
             moduleInfo.pCode(spv);
             
             LongBuffer pModule = MemoryUtil.memAllocLong(1);
-            JNI.callPPPPI(device, moduleInfo.address(), 0L, MemoryUtil.memAddress(pModule), vkCreateShaderModuleAddr);
+            JNI.callPPPPI(deviceHandle, moduleInfo.address(), 0L, MemoryUtil.memAddress(pModule), vkCreateShaderModuleAddr);
             long shaderModule = pModule.get(0);
             MemoryUtil.memFree(pModule);
             moduleInfo.free();
@@ -119,7 +165,7 @@ public class RayTracingPipeline {
             layoutInfo.pBindings(binding);
             
             LongBuffer pLayout = MemoryUtil.memAllocLong(1);
-            JNI.callPPPPI(device, layoutInfo.address(), 0L, MemoryUtil.memAddress(pLayout), vkCreateDescriptorSetLayoutAddr);
+            JNI.callPPPPI(deviceHandle, layoutInfo.address(), 0L, MemoryUtil.memAddress(pLayout), vkCreateDescriptorSetLayoutAddr);
             this.descriptorSetLayout = pLayout.get(0);
             MemoryUtil.memFree(pLayout);
             layoutInfo.free();
@@ -133,7 +179,7 @@ public class RayTracingPipeline {
             pipelineLayoutInfo.pSetLayouts(pSetLayouts);
             
             LongBuffer pPipelineLayout = MemoryUtil.memAllocLong(1);
-            JNI.callPPPPI(device, pipelineLayoutInfo.address(), 0L, MemoryUtil.memAddress(pPipelineLayout), vkCreatePipelineLayoutAddr);
+            JNI.callPPPPI(deviceHandle, pipelineLayoutInfo.address(), 0L, MemoryUtil.memAddress(pPipelineLayout), vkCreatePipelineLayoutAddr);
             this.pipelineLayout = pPipelineLayout.get(0);
             MemoryUtil.memFree(pPipelineLayout);
             MemoryUtil.memFree(pSetLayouts);
@@ -149,14 +195,14 @@ public class RayTracingPipeline {
             pipelineInfo.stage().pName(MemoryUtil.memUTF8("main"));
             
             LongBuffer pPipeline = MemoryUtil.memAllocLong(1);
-            JNI.callPPPPPPI(device, 0L, 1L, pipelineInfo.address(), 0L, MemoryUtil.memAddress(pPipeline), vkCreateComputePipelinesAddr);
+            JNI.callPPPPPPI(deviceHandle, 0L, 1L, pipelineInfo.address(), 0L, MemoryUtil.memAddress(pPipeline), vkCreateComputePipelinesAddr);
             this.pipeline = pPipeline.get(0);
             
             VulkanRTMod.LOGGER.info("Ray Tracing Compute Pipeline Created: " + pipeline);
             
             MemoryUtil.memFree(pPipeline);
             pipelineInfo.free();
-            JNI.callPJPV(device, shaderModule, 0L, vkDestroyShaderModuleAddr);
+            JNI.callPJPV(deviceHandle, shaderModule, 0L, vkDestroyShaderModuleAddr);
             
         } catch (Exception e) {
             VulkanRTMod.LOGGER.error("Failed to create RT Pipeline", e);
@@ -170,7 +216,7 @@ public class RayTracingPipeline {
         poolInfo.flags(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
         
         LongBuffer pPool = MemoryUtil.memAllocLong(1);
-        JNI.callPPPPI(device, poolInfo.address(), 0L, MemoryUtil.memAddress(pPool), vkCreateCommandPoolAddr);
+        JNI.callPPPPI(deviceHandle, poolInfo.address(), 0L, MemoryUtil.memAddress(pPool), vkCreateCommandPoolAddr);
         this.commandPool = pPool.get(0);
         MemoryUtil.memFree(pPool);
         poolInfo.free();
@@ -182,11 +228,12 @@ public class RayTracingPipeline {
         allocInfo.commandBufferCount(1);
         
         PointerBuffer pCmd = MemoryUtil.memAllocPointer(1);
-        // FIX: callPPPI (Device, Info, pCmd)
-        JNI.callPPPI(device, allocInfo.address(), MemoryUtil.memAddress(pCmd), vkAllocateCommandBuffersAddr);
+        JNI.callPPPI(deviceHandle, allocInfo.address(), MemoryUtil.memAddress(pCmd), vkAllocateCommandBuffersAddr);
         
-        // Wrap in object for VK10 calls
-        this.commandBuffer = new VkCommandBuffer(pCmd.get(0), new VkDevice(device, new VkDevice(device, VK.getCapabilities()), VK.getCapabilities()));
+        long cmdHandle = pCmd.get(0);
+        // Wrap command buffer object using the device object passed in constructor
+        this.commandBuffer = new VkCommandBuffer(cmdHandle, deviceWrapper);
+        
         MemoryUtil.memFree(pCmd);
         allocInfo.free();
         
@@ -201,7 +248,7 @@ public class RayTracingPipeline {
         descPoolInfo.maxSets(1);
         
         LongBuffer pDescPool = MemoryUtil.memAllocLong(1);
-        JNI.callPPPPI(device, descPoolInfo.address(), 0L, MemoryUtil.memAddress(pDescPool), vkCreateDescriptorPoolAddr);
+        JNI.callPPPPI(deviceHandle, descPoolInfo.address(), 0L, MemoryUtil.memAddress(pDescPool), vkCreateDescriptorPoolAddr);
         this.descriptorPool = pDescPool.get(0);
         MemoryUtil.memFree(pDescPool);
         descPoolInfo.free();
@@ -216,8 +263,7 @@ public class RayTracingPipeline {
         setAllocInfo.pSetLayouts(pSetLayouts);
         
         LongBuffer pSet = MemoryUtil.memAllocLong(1);
-        // FIX: callPPPI (Device, Info, pSet)
-        JNI.callPPPI(device, setAllocInfo.address(), MemoryUtil.memAddress(pSet), vkAllocateDescriptorSetsAddr);
+        JNI.callPPPI(deviceHandle, setAllocInfo.address(), MemoryUtil.memAddress(pSet), vkAllocateDescriptorSetsAddr);
         this.descriptorSet = pSet.get(0);
         MemoryUtil.memFree(pSet);
         MemoryUtil.memFree(pSetLayouts);
@@ -242,7 +288,7 @@ public class RayTracingPipeline {
         write.descriptorCount(1);
         write.pImageInfo(imageInfo);
         
-        JNI.callPPPPI(device, 1, write.address(), 0, vkUpdateDescriptorSetsAddr);
+        JNI.callPPPPI(deviceHandle, 1, write.address(), 0, vkUpdateDescriptorSetsAddr);
         
         write.free();
         imageInfo.free();
@@ -251,30 +297,30 @@ public class RayTracingPipeline {
     public void dispatch(int width, int height) {
         if (pipeline == 0 || commandBuffer == null) return;
         
-        // Use VK10 wrappers for standard command buffer recording
-        // This avoids manual JNI signature matching for complex calls
-        
         VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc();
         beginInfo.sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
         beginInfo.flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
         
-        vkBeginCommandBuffer(commandBuffer, beginInfo);
+        // Use JNI for begin (simple)
+        JNI.callPPI(commandBuffer.address(), beginInfo.address(), vkBeginCommandBufferAddr);
         beginInfo.free();
         
+        // Use VK10 wrappers for complex calls (Bind/Dispatch)
+        // These will use the `deviceWrapper` we constructed internally
         vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         
         LongBuffer pSets = MemoryUtil.memAllocLong(1);
         pSets.put(0, descriptorSet);
         
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, pSets, null);
-        
         MemoryUtil.memFree(pSets);
         
         int groupX = (width + 7) / 8;
         int groupY = (height + 7) / 8;
         vkCmdDispatch(commandBuffer, groupX, groupY, 1);
         
-        vkEndCommandBuffer(commandBuffer);
+        // JNI for End
+        JNI.callPI(commandBuffer.address(), vkEndCommandBufferAddr);
         
         // Submit
         VkSubmitInfo submitInfo = VkSubmitInfo.calloc();
@@ -284,21 +330,19 @@ public class RayTracingPipeline {
         pCmds.flip();
         submitInfo.pCommandBuffers(pCmds);
         
-        // We can use the Queue object wrapper here if we created it, 
-        // or just use JNI for the simple queue submit.
-        // Let's use JNI for submit as it is simple.
-        JNI.callPJPI(queue, submitInfo.address(), 0L, vkQueueSubmitAddr);
-        JNI.callPI(queue, vkQueueWaitIdleAddr);
+        // Use VK10 wrapper for submit since we have queue wrapper
+        vkQueueSubmit(queueWrapper, submitInfo, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queueWrapper);
         
         MemoryUtil.memFree(pCmds);
         submitInfo.free();
     }
     
     public void destroy() {
-        if (descriptorPool != 0) JNI.callPJPV(device, descriptorPool, 0L, vkDestroyDescriptorPoolAddr);
-        if (pipeline != 0) JNI.callPJPV(device, pipeline, 0L, vkDestroyPipelineAddr);
-        if (pipelineLayout != 0) JNI.callPJPV(device, pipelineLayout, 0L, vkDestroyPipelineLayoutAddr);
-        if (descriptorSetLayout != 0) JNI.callPJPV(device, descriptorSetLayout, 0L, vkDestroyDescriptorSetLayoutAddr);
-        if (commandPool != 0) JNI.callPJPV(device, commandPool, 0L, vkDestroyCommandPoolAddr);
+        if (descriptorPool != 0) JNI.callPJPV(deviceHandle, descriptorPool, 0L, vkDestroyDescriptorPoolAddr);
+        if (pipeline != 0) JNI.callPJPV(deviceHandle, pipeline, 0L, vkDestroyPipelineAddr);
+        if (pipelineLayout != 0) JNI.callPJPV(deviceHandle, pipelineLayout, 0L, vkDestroyPipelineLayoutAddr);
+        if (descriptorSetLayout != 0) JNI.callPJPV(deviceHandle, descriptorSetLayout, 0L, vkDestroyDescriptorSetLayoutAddr);
+        if (commandPool != 0) JNI.callPJPV(deviceHandle, commandPool, 0L, vkDestroyCommandPoolAddr);
     }
 }
