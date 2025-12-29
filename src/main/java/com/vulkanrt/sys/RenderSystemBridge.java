@@ -2,14 +2,16 @@ package com.vulkanrt.sys;
 
 import com.vulkanrt.VulkanRTMod;
 import net.minecraft.client.MinecraftClient;
+import org.lwjgl.opengl.EXTSemaphore;
 import org.lwjgl.opengl.GL11;
-import org.lwjgl.opengl.GL13; // Added GL13 for GL_TEXTURE0
+import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.FloatBuffer;
+// import java.nio.IntBuffer;
 
 public class RenderSystemBridge {
 
@@ -19,13 +21,13 @@ public class RenderSystemBridge {
     private static boolean initialized = false;
 
     private static void init() {
-        if (initialized) return;
+        if (initialized)
+            return;
 
         VulkanRTMod.LOGGER.info("[RenderSystemBridge] Initializing Texture Overlay...");
-        
-        // Make sure SharedTextureManager is ready
+
         if (SharedTextureManager.getGlTextureId() == 0) {
-             SharedTextureManager.init(null, 1920, 1080); // Dummy init for testing
+            SharedTextureManager.init(0, 1920, 1080);
         }
 
         // Textured Shader
@@ -34,7 +36,6 @@ public class RenderSystemBridge {
                 "out vec2 TexCoord;\n" +
                 "void main() {\n" +
                 "    gl_Position = vec4(aPos, 1.0);\n" +
-                "    // Convert position (-1 to 1) to UV (0 to 1)\n" +
                 "    TexCoord = (aPos.xy + 1.0) / 2.0;\n" +
                 "}";
 
@@ -43,16 +44,14 @@ public class RenderSystemBridge {
                 "in vec2 TexCoord;\n" +
                 "uniform sampler2D screenTexture;\n" +
                 "void main() {\n" +
-                "    // Sample the Vulkan texture\n" +
                 "    FragColor = texture(screenTexture, TexCoord);\n" +
-                "    // Force Alpha to 1.0 so we see it even if texture is transparent\n" +
                 "    FragColor.a = 1.0;\n" +
                 "}";
 
         int vertexShader = GL20.glCreateShader(GL20.GL_VERTEX_SHADER);
         GL20.glShaderSource(vertexShader, vertexSource);
         GL20.glCompileShader(vertexShader);
-        
+
         int fragmentShader = GL20.glCreateShader(GL20.GL_FRAGMENT_SHADER);
         GL20.glShaderSource(fragmentShader, fragmentSource);
         GL20.glCompileShader(fragmentShader);
@@ -70,10 +69,10 @@ public class RenderSystemBridge {
         GL30.glBindVertexArray(quadVAO);
 
         float[] vertices = {
-            -1.0f,  1.0f, 0.0f, 
-            -1.0f, -1.0f, 0.0f, 
-             1.0f, -1.0f, 0.0f, 
-             1.0f,  1.0f, 0.0f  
+                -1.0f, 1.0f, 0.0f,
+                -1.0f, -1.0f, 0.0f,
+                1.0f, -1.0f, 0.0f,
+                1.0f, 1.0f, 0.0f
         };
 
         FloatBuffer buffer = MemoryUtil.memAllocFloat(vertices.length);
@@ -89,47 +88,82 @@ public class RenderSystemBridge {
 
         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
         GL30.glBindVertexArray(0);
-        
+
         initialized = true;
     }
 
     public static void renderOverlay(MinecraftClient client) {
         init();
 
-        // 1. Bind Window Framebuffer
-        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
+        if (SharedTextureManager.getGlTextureId() == 0)
+            return;
 
-        // 2. Disable Tests
+        // 1. Save State
+        boolean depthTest = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
+        boolean cullFace = GL11.glIsEnabled(GL11.GL_CULL_FACE);
+        boolean blend = GL11.glIsEnabled(GL11.GL_BLEND);
+
+        // 2. Setup Overlay State
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
         GL11.glDisable(GL11.GL_DEPTH_TEST);
         GL11.glDisable(GL11.GL_CULL_FACE);
-        GL11.glDisable(GL11.GL_SCISSOR_TEST); 
         GL11.glDisable(GL11.GL_BLEND);
-        GL11.glColorMask(true, true, true, true);
-        
+
         GL20.glUseProgram(shaderProgram);
         GL30.glBindVertexArray(quadVAO);
-        
+
+        // --- WAIT FOR VULKAN SEMAPHORE ---
+        if (VulkanRTMod.getInstance() != null) {
+            VGSemaphore sem = VulkanRTMod.getInstance().getRenderCompleteSemaphore();
+
+            // SAFETY: Check if semaphore has been signaled at least once.
+            // If we wait on an unsignaled semaphore, we may crash or freeze.
+            if (sem != null && VulkanRTMod.getInstance().isSemaphoreSignaled()) {
+                EXTSemaphore.nglWaitSemaphoreEXT(sem.getGlHandle(), 0, 0, 0, 0, 0);
+            } else {
+                // FALLBACK: Don't draw if not ready. Restoring state to prevent side effects.
+                GL30.glBindVertexArray(0);
+                GL20.glUseProgram(0);
+                if (depthTest)
+                    GL11.glEnable(GL11.GL_DEPTH_TEST);
+                if (cullFace)
+                    GL11.glEnable(GL11.GL_CULL_FACE);
+                if (blend)
+                    GL11.glEnable(GL11.GL_BLEND);
+                return;
+            }
+        }
+
         // 3. Bind Texture
-        GL13.glActiveTexture(GL13.GL_TEXTURE0); // Corrected to GL13
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, SharedTextureManager.getGlTextureId());
         GL20.glUniform1i(GL20.glGetUniformLocation(shaderProgram, "screenTexture"), 0);
-        
-        // 4. Set Viewport & Scissor (Top Left Box)
+
+        // 4. Draw Scissor Box
         if (client.getWindow() != null) {
             int winW = client.getWindow().getFramebufferWidth();
             int winH = client.getWindow().getFramebufferHeight();
+
             GL11.glViewport(0, 0, winW, winH);
 
             GL11.glEnable(GL11.GL_SCISSOR_TEST);
             GL11.glScissor(0, winH - 300, 300, 300); // 300x300 box
-            
-            GL11.glDrawArrays(GL11.GL_TRIANGLE_FAN, 0, 4);
+
+            GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
         }
 
-        // 5. Cleanup
-        GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        // 5. Cleanup & Restore State
         GL30.glBindVertexArray(0);
         GL20.glUseProgram(0);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+
+        if (depthTest)
+            GL11.glEnable(GL11.GL_DEPTH_TEST);
+        if (cullFace)
+            GL11.glEnable(GL11.GL_CULL_FACE);
+        if (blend)
+            GL11.glEnable(GL11.GL_BLEND);
+
+        GL11.glDisable(GL11.GL_SCISSOR_TEST);
     }
 }

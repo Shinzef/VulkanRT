@@ -10,7 +10,7 @@
   "icon": "assets/vulkanrt/icon.png",
   "environment": "*",
   "entrypoints": {
-    "main": [ "com.vulkanrt.VulkanRTMod" ]
+    "client": [ "com.vulkanrt.VulkanRTMod" ]
   },
   "mixins": [ "vulkanrt.mixins.json" ],
   "depends": {

@@ -15,12 +15,14 @@ import java.util.Map;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+import static org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT; // Use Core 1.2 constant
 import static org.lwjgl.vulkan.KHRBufferDeviceAddress.VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
-import static org.lwjgl.vulkan.KHRAccelerationStructure.*;
 import static org.lwjgl.vulkan.KHRBufferDeviceAddress.*;
+import static org.lwjgl.vulkan.KHRAccelerationStructure.*;
 import static org.lwjgl.vulkan.KHRDeferredHostOperations.*;
 
 public class AccelerationStructureManager {
+    // ... existing fields ...
     private final long device;
     private final long physicalDevice;
     private final long instance;
@@ -42,15 +44,25 @@ public class AccelerationStructureManager {
     private final long vkBeginCommandBufferAddr;
     private final long vkEndCommandBufferAddr;
     
+    // Helper Function Pointers
+    private final long vkMapMemoryAddr;
+    private final long vkUnmapMemoryAddr;
+    
     // Extension Function Pointers
     private final long vkCreateAccelerationStructureKHRAddr;
     private final long vkGetAccelerationStructureBuildSizesKHRAddr;
     private final long vkCmdBuildAccelerationStructuresKHRAddr;
     private final long vkGetBufferDeviceAddressKHRAddr;
+    private final long vkDestroyAccelerationStructureKHRAddr;
     
     private final Map<Long, Long> activeBLAS = new HashMap<>(); 
     private final Map<Long, Long> blasBuffers = new HashMap<>(); 
     private final Map<Long, Long> blasMemory = new HashMap<>(); 
+    
+    // TLAS State
+    private long tlasHandle = 0;
+    private VulkanBuffer tlasBuffer = null;
+    private VulkanBuffer instanceBuffer = null;
 
     public AccelerationStructureManager(long instance, long device, long physicalDevice) {
         this.instance = instance;
@@ -75,12 +87,15 @@ public class AccelerationStructureManager {
         this.vkFreeCommandBuffersAddr = getFunc(device, getDeviceProcAddr, "vkFreeCommandBuffers");
         this.vkBeginCommandBufferAddr = getFunc(device, getDeviceProcAddr, "vkBeginCommandBuffer");
         this.vkEndCommandBufferAddr = getFunc(device, getDeviceProcAddr, "vkEndCommandBuffer");
+        this.vkMapMemoryAddr = getFunc(device, getDeviceProcAddr, "vkMapMemory");
+        this.vkUnmapMemoryAddr = getFunc(device, getDeviceProcAddr, "vkUnmapMemory");
 
         // Load RT Extensions
         this.vkCreateAccelerationStructureKHRAddr = getFunc(device, getDeviceProcAddr, "vkCreateAccelerationStructureKHR");
         this.vkGetAccelerationStructureBuildSizesKHRAddr = getFunc(device, getDeviceProcAddr, "vkGetAccelerationStructureBuildSizesKHR");
         this.vkCmdBuildAccelerationStructuresKHRAddr = getFunc(device, getDeviceProcAddr, "vkCmdBuildAccelerationStructuresKHR");
         this.vkGetBufferDeviceAddressKHRAddr = getFunc(device, getDeviceProcAddr, "vkGetBufferDeviceAddressKHR");
+        this.vkDestroyAccelerationStructureKHRAddr = getFunc(device, getDeviceProcAddr, "vkDestroyAccelerationStructureKHR");
         
         // 1. Get Queue
         long vkGetDeviceQueueAddr = getFunc(device, getDeviceProcAddr, "vkGetDeviceQueue");
@@ -131,6 +146,10 @@ public class AccelerationStructureManager {
         if (addr == 0) throw new RuntimeException("Failed to load function: " + name);
         return addr;
     }
+    
+    public long getTLAS() {
+        return tlasHandle;
+    }
 
     public void createBLAS(long chunkKey, GeometryManager.ChunkBuffer chunkBuffer) {
         if (activeBLAS.containsKey(chunkKey)) return;
@@ -165,7 +184,6 @@ public class AccelerationStructureManager {
         maxPrimitives.put(0, (int)(vertexCount / 3));
         maxPrimitives.flip();
         
-        // FIX: Removed (long) cast from 2nd arg to match signature (long, int, long, long, long, long)
         JNI.callPPPPP(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, buildInfo.address(), MemoryUtil.memAddress(maxPrimitives), sizeInfo.address(), vkGetAccelerationStructureBuildSizesKHRAddr);
         
         long accelerationStructureSize = sizeInfo.accelerationStructureSize();
@@ -234,6 +252,154 @@ public class AccelerationStructureManager {
         geometries.free();
         
         VulkanRTMod.LOGGER.info("Built BLAS for Chunk Key: " + chunkKey);
+    }
+    
+    public void buildTLAS(boolean update) {
+        if (activeBLAS.isEmpty()) return;
+
+        int instanceCount = activeBLAS.size();
+        
+        if (instanceBuffer != null) {
+            destroyBuffer(instanceBuffer);
+            instanceBuffer = null;
+        }
+
+        long instanceBufferSize = instanceCount * 64L; 
+        instanceBuffer = createBuffer(instanceBufferSize, 
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+        );
+
+        long instanceAddr = getBufferDeviceAddress(instanceBuffer.buffer);
+
+        long ptr = mapBuffer(instanceBuffer.memory, instanceBufferSize);
+        VkAccelerationStructureInstanceKHR.Buffer instances = VkAccelerationStructureInstanceKHR.create(ptr, instanceCount);
+        
+        int i = 0;
+        for (Map.Entry<Long, Long> entry : activeBLAS.entrySet()) {
+            long chunkKey = entry.getKey();
+            long blasHandle = entry.getValue();
+            
+            int cx = (int)(chunkKey & 0xFFFFFFFFL);
+            int cz = (int)(chunkKey >>> 32);
+            float worldX = cx * 16.0f;
+            float worldZ = cz * 16.0f;
+            float worldY = 0.0f; 
+
+            VkAccelerationStructureInstanceKHR instance = instances.get(i);
+            
+            // FIXED: Use .matrix().put(float[]) or put(index, val)
+            // VkTransformMatrixKHR has a flat buffer or struct fields
+            // Standard LWJGL way is accessing the transform struct
+            
+            // 3x4 Row Major: [ 1 0 0 tx ]
+            //                [ 0 1 0 ty ]
+            //                [ 0 0 1 tz ]
+            
+            VkTransformMatrixKHR transform = instance.transform();
+            
+            // Row 0
+            transform.matrix(0, 1.0f); // 0,0
+            transform.matrix(1, 0.0f); // 0,1
+            transform.matrix(2, 0.0f); // 0,2
+            transform.matrix(3, worldX); // 0,3
+            
+            // Row 1
+            transform.matrix(4, 0.0f); // 1,0
+            transform.matrix(5, 1.0f); // 1,1
+            transform.matrix(6, 0.0f); // 1,2
+            transform.matrix(7, worldY); // 1,3
+            
+            // Row 2
+            transform.matrix(8, 0.0f); // 2,0
+            transform.matrix(9, 0.0f); // 2,1
+            transform.matrix(10, 1.0f); // 2,2
+            transform.matrix(11, worldZ); // 2,3
+            
+            instance.instanceCustomIndex(i); 
+            instance.mask(0xFF);
+            instance.instanceShaderBindingTableRecordOffset(0);
+            instance.flags(VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR);
+            instance.accelerationStructureReference(blasHandle); 
+            
+            i++;
+        }
+        
+        unmapBuffer(instanceBuffer.memory);
+
+        VkAccelerationStructureGeometryKHR.Buffer geometry = VkAccelerationStructureGeometryKHR.calloc(1);
+        geometry.sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR);
+        geometry.geometryType(VK_GEOMETRY_TYPE_INSTANCES_KHR);
+        geometry.geometry().instances().sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR);
+        geometry.geometry().instances().arrayOfPointers(false);
+        geometry.geometry().instances().data().deviceAddress(instanceAddr);
+        
+        VkAccelerationStructureBuildGeometryInfoKHR buildInfo = VkAccelerationStructureBuildGeometryInfoKHR.calloc();
+        buildInfo.sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR);
+        buildInfo.type(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+        buildInfo.flags(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
+        buildInfo.mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR);
+        buildInfo.pGeometries(geometry);
+        
+        VkAccelerationStructureBuildSizesInfoKHR sizeInfo = VkAccelerationStructureBuildSizesInfoKHR.calloc();
+        sizeInfo.sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR);
+        
+        IntBuffer countBuf = MemoryUtil.memAllocInt(1);
+        countBuf.put(0, instanceCount);
+        countBuf.flip();
+        
+        JNI.callPPPPP(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, buildInfo.address(), MemoryUtil.memAddress(countBuf), sizeInfo.address(), vkGetAccelerationStructureBuildSizesKHRAddr);
+        
+        long tlasSize = sizeInfo.accelerationStructureSize();
+        long scratchSize = sizeInfo.buildScratchSize();
+        
+        if (tlasHandle != 0) {
+             JNI.callPJPV(device, tlasHandle, 0L, vkDestroyAccelerationStructureKHRAddr);
+             destroyBuffer(tlasBuffer);
+        }
+        
+        tlasBuffer = createBuffer(tlasSize, 
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            
+        VkAccelerationStructureCreateInfoKHR createInfo = VkAccelerationStructureCreateInfoKHR.calloc();
+        createInfo.sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR);
+        createInfo.buffer(tlasBuffer.buffer);
+        createInfo.size(tlasSize);
+        createInfo.type(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+        
+        LongBuffer pTLAS = MemoryUtil.memAllocLong(1);
+        JNI.callPPPPI(device, createInfo.address(), 0L, MemoryUtil.memAddress(pTLAS), vkCreateAccelerationStructureKHRAddr);
+        tlasHandle = pTLAS.get(0);
+        MemoryUtil.memFree(pTLAS);
+        
+        VulkanBuffer scratchBuffer = createBuffer(scratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        long scratchAddr = getBufferDeviceAddress(scratchBuffer.buffer);
+        
+        buildInfo.dstAccelerationStructure(tlasHandle);
+        buildInfo.scratchData().deviceAddress(scratchAddr);
+        
+        VkAccelerationStructureBuildRangeInfoKHR.Buffer ranges = VkAccelerationStructureBuildRangeInfoKHR.calloc(1);
+        ranges.primitiveCount(instanceCount);
+        
+        long cmd = beginSingleTimeCommands();
+        
+        PointerBuffer pRanges = MemoryUtil.memAllocPointer(1);
+        pRanges.put(0, ranges);
+        
+        JNI.callPPPPV(cmd, 1, buildInfo.address(), MemoryUtil.memAddress(pRanges), vkCmdBuildAccelerationStructuresKHRAddr);
+        
+        endSingleTimeCommands(cmd);
+        
+        destroyBuffer(scratchBuffer);
+        
+        MemoryUtil.memFree(pRanges);
+        MemoryUtil.memFree(countBuf);
+        ranges.free();
+        createInfo.free();
+        sizeInfo.free();
+        buildInfo.free();
+        geometry.free();
     }
     
     private long getBufferDeviceAddress(long buffer) {
@@ -336,6 +502,18 @@ public class AccelerationStructureManager {
         pFreeCmd.put(0, cmd);
         JNI.callPPPV(device, commandPool, 1, MemoryUtil.memAddress(pFreeCmd), vkFreeCommandBuffersAddr);
         MemoryUtil.memFree(pFreeCmd);
+    }
+    
+    private long mapBuffer(long memory, long size) {
+        PointerBuffer pData = MemoryUtil.memAllocPointer(1);
+        JNI.callPJJJJPI(device, memory, 0L, size, 0L, MemoryUtil.memAddress(pData), vkMapMemoryAddr);
+        long addr = pData.get(0);
+        MemoryUtil.memFree(pData);
+        return addr;
+    }
+    
+    private void unmapBuffer(long memory) {
+        JNI.callPJV(device, memory, vkUnmapMemoryAddr);
     }
 
     private static class VulkanBuffer {
