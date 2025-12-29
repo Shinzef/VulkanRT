@@ -17,7 +17,6 @@ repositories {
         name = "Modrinth"
         url = "https://api.modrinth.com/maven"
     }
-    // Add anarres/douira repos if needed, but Maven Central usually has them.
 }
 
 loom {
@@ -47,19 +46,12 @@ dependencies {
     implementation "org.lwjgl:lwjgl-shaderc:3.3.3" 
     implementation "org.lwjgl:lwjgl-shaderc:3.3.3:natives-windows"
 
-    // --- FIXING DEPENDENCY HELL ---
-    
-    // 1. Comment out manual 'jcpp' and 'glsl-transformer' first. 
-    //    Ideally, Iris's mod jar or maven metadata should provide these.
-    //    If you get "NoClassDefFoundError" again, UNCOMMENT them but change the version.
-    
-    // implementation "org.anarres:jcpp:1.4.14" 
-    // implementation "io.github.douira:glsl-transformer:2.0.0-pre13" 
-
-    // TRY THIS INSTEAD if the above are needed:
-    // Iris 1.7+ often embeds a shaded version or requires specific ones.
-    // If you crash with "NoClassDefFoundError", try version 2.0.0-pre12
-    // implementation "io.github.douira:glsl-transformer:2.0.0-pre12"
+    // Required because the Iris dev jar does not include these libraries.
+    // This fixes "NoClassDefFoundError: org/anarres/cpp/LexerException" and others.
+    implementation "org.anarres:jcpp:1.4.14"
+    modImplementation "io.github.douira:glsl-transformer:3.0.0-pre3"
+    implementation "org.antlr:antlr4-runtime:4.13.1"
+    implementation "org.joml:joml:1.10.5"
 }
 
 processResources {

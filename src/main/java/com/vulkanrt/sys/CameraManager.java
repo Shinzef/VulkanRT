@@ -13,23 +13,22 @@ import java.nio.LongBuffer;
 import static org.lwjgl.vulkan.VK10.*;
 
 public class CameraManager {
-    private final VkDevice device;           // Changed from long to VkDevice
-    private final VkPhysicalDevice physicalDevice; // Changed from long to VkPhysicalDevice
-    
+    private final VkDevice device;
+    private final VkPhysicalDevice physicalDevice;
+
     // Vulkan Handles
     private long buffer;
     private long memory;
-    private final long size = 144; 
-    
+    private final long size = 144;
+
     // CPU-side Cache
     private final FloatBuffer hostBuffer;
 
-    // Constructor now accepts VkDevice objects
     public CameraManager(VkDevice device, VkPhysicalDevice physicalDevice) {
         this.device = device;
         this.physicalDevice = physicalDevice;
-        this.hostBuffer = MemoryUtil.memAllocFloat((int)(size / 4));
-        
+        this.hostBuffer = MemoryUtil.memAllocFloat((int) (size / 4));
+
         createUniformBuffer();
     }
 
@@ -42,7 +41,6 @@ public class CameraManager {
             bufInfo.sharingMode(VK_SHARING_MODE_EXCLUSIVE);
 
             LongBuffer pBuffer = stack.mallocLong(1);
-            // Now passing 'device' (VkDevice object) correctly
             if (vkCreateBuffer(device, bufInfo, null, pBuffer) != VK_SUCCESS) {
                 throw new RuntimeException("Failed to create Camera UBO");
             }
@@ -54,11 +52,11 @@ public class CameraManager {
             VkMemoryAllocateInfo allocInfo = VkMemoryAllocateInfo.calloc(stack);
             allocInfo.sType(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
             allocInfo.allocationSize(memReqs.size());
-            
+
             int memType = VulkanRTMod.getInstance().getGeometryManager()
-                .findMemoryType(memReqs.memoryTypeBits(), 
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-                
+                    .findMemoryType(memReqs.memoryTypeBits(),
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
             allocInfo.memoryTypeIndex(memType);
 
             LongBuffer pMemory = stack.mallocLong(1);
@@ -74,16 +72,16 @@ public class CameraManager {
     public void update(Matrix4f viewMatrix, Matrix4f projMatrix, float sunX, float sunY, float sunZ) {
         Matrix4f viewInv = new Matrix4f(viewMatrix).invert();
         Matrix4f projInv = new Matrix4f(projMatrix).invert();
-        
+
         hostBuffer.clear();
-        viewInv.get(0, hostBuffer); 
+        viewInv.get(0, hostBuffer);
         projInv.get(16, hostBuffer);
-        
+
         hostBuffer.put(32, sunX);
         hostBuffer.put(33, sunY);
         hostBuffer.put(34, sunZ);
         hostBuffer.put(35, 0.0f);
-        
+
         PointerBuffer pData = MemoryUtil.memAllocPointer(1);
         vkMapMemory(device, memory, 0, size, 0, pData);
         long addr = pData.get(0);
@@ -92,8 +90,10 @@ public class CameraManager {
         MemoryUtil.memFree(pData);
     }
 
-    public long getBufferHandle() { return buffer; }
-    
+    public long getBufferHandle() {
+        return buffer;
+    }
+
     public void cleanup() {
         vkDestroyBuffer(device, buffer, null);
         vkFreeMemory(device, memory, null);
