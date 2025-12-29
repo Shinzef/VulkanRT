@@ -60,7 +60,8 @@ public class VulkanRTMod implements ClientModInitializer {
     // State
     private int queueFamilyIndex = -1;
     private boolean initialized = false;
-    private boolean semaphoreSignaled = false; // Guard for Frame 0
+    private boolean semaphoreSignaled = false;
+    private long frameCount = 0;
 
     @Override
     public void onInitializeClient() {
@@ -100,9 +101,12 @@ public class VulkanRTMod implements ClientModInitializer {
         return renderCompleteSemaphore;
     }
 
-    // Safety check for RenderSystemBridge
     public boolean isSemaphoreSignaled() {
         return semaphoreSignaled;
+    }
+
+    public long getFrameCount() {
+        return frameCount;
     }
 
     public void updateDepthTexture(int textureId) {
@@ -138,7 +142,6 @@ public class VulkanRTMod implements ClientModInitializer {
             cameraManager = new CameraManager(vkDevice, vkPhysicalDevice);
 
             syncManager = new SyncManager(vkDevice.address());
-            // Deferred semaphore creation to renderTick to ensure GL Context
 
             rtPipeline.init();
 
@@ -146,7 +149,6 @@ public class VulkanRTMod implements ClientModInitializer {
         }
     }
 
-    // ... (Helpers createInstance, pickPhysicalDevice, etc. remain unchanged) ...
     private void createInstance(MemoryStack stack) {
         VkApplicationInfo appInfo = VkApplicationInfo.calloc(stack);
         appInfo.sType(VK_STRUCTURE_TYPE_APPLICATION_INFO);
@@ -264,19 +266,6 @@ public class VulkanRTMod implements ClientModInitializer {
         if (textureManager.getVulkanImage() == 0) {
             textureManager.createSharedTexture(1920, 1080);
             rtPipeline.updateDescriptorSets(textureManager);
-            LOGGER.info("[VulkanRT] Deferred Texture Creation Completed.");
-        } else {
-            // textureManager.ensureInitialized();
-        }
-
-        // Lazy Init Semaphore (inside render thread context)
-        if (renderCompleteSemaphore == null && syncManager != null) {
-            try {
-                renderCompleteSemaphore = syncManager.createSharedSemaphore();
-                LOGGER.info("[VulkanRT] Shared Semaphore Created Successfully.");
-            } catch (Exception e) {
-                LOGGER.error("Failed to create semaphore", e);
-            }
         }
 
         if (accelerationStructureManager != null) {
@@ -316,7 +305,7 @@ public class VulkanRTMod implements ClientModInitializer {
 
             rtPipeline.dispatch(commandBuffer, 1920, 1080);
 
-            // 2. Transition GENERAL -> GENERAL (Memory Read/Write Barrier)
+            // 2. Transition GENERAL -> SHADER_READ_ONLY (For OpenGL)
             VkImageMemoryBarrier.Buffer barrierFromCompute = VkImageMemoryBarrier.calloc(1, stack);
             barrierFromCompute.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
             barrierFromCompute.oldLayout(VK_IMAGE_LAYOUT_GENERAL);
@@ -343,14 +332,20 @@ public class VulkanRTMod implements ClientModInitializer {
             submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
             submitInfo.pCommandBuffers(stack.pointers(commandBuffer));
 
-            if (renderCompleteSemaphore != null) {
-                submitInfo.pSignalSemaphores(stack.longs(renderCompleteSemaphore.getHandle()));
-            }
+            // DISABLED SEMAPHORE SIGNALING: Causes crashes if OpenGL isn't ready to wait.
+            // Using WaitIdle instead for robustness.
+            // if (renderCompleteSemaphore != null) {
+            // submitInfo.pSignalSemaphores(stack.longs(renderCompleteSemaphore.getHandle()));
+            // }
 
             vkQueueSubmit(computeQueue, submitInfo, VK_NULL_HANDLE);
 
-            // Set flag to allow OpenGL to draw in next frame
+            // FIX: Force CPU-GPU Sync. This stops the driver from crashing due to race
+            // conditions.
+            vkQueueWaitIdle(computeQueue);
+
             semaphoreSignaled = true;
+            frameCount++;
         }
     }
 }

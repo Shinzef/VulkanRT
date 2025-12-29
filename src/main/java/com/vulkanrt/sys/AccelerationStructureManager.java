@@ -15,7 +15,7 @@ import java.util.Map;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-import static org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT; // Use Core 1.2 constant
+import static org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 import static org.lwjgl.vulkan.KHRBufferDeviceAddress.VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
 import static org.lwjgl.vulkan.KHRBufferDeviceAddress.*;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.*;
@@ -44,7 +44,6 @@ public class AccelerationStructureManager {
     private final long vkBeginCommandBufferAddr;
     private final long vkEndCommandBufferAddr;
 
-    // Helper Function Pointers
     private final long vkMapMemoryAddr;
     private final long vkUnmapMemoryAddr;
 
@@ -105,7 +104,7 @@ public class AccelerationStructureManager {
         // 1. Get Queue
         long vkGetDeviceQueueAddr = getFunc(device, getDeviceProcAddr, "vkGetDeviceQueue");
         PointerBuffer pQueue = MemoryUtil.memAllocPointer(1);
-        JNI.callPPPPV(device, 0L, 0L, MemoryUtil.memAddress(pQueue), vkGetDeviceQueueAddr);
+        JNI.callPPPPV(device, 0, 0, MemoryUtil.memAddress(pQueue), vkGetDeviceQueueAddr);
         this.queue = pQueue.get(0);
         MemoryUtil.memFree(pQueue);
 
@@ -142,7 +141,6 @@ public class AccelerationStructureManager {
         JNI.callPPV(physicalDevice, props2.address(), vkGetPhysicalDeviceProperties2Addr);
 
         this.minScratchAlignment = asProps.minAccelerationStructureScratchOffsetAlignment();
-        VulkanRTMod.LOGGER.info("AccelerationStructureManager: Min Scratch Alignment = " + minScratchAlignment);
 
         asProps.free();
         props2.free();
@@ -161,12 +159,13 @@ public class AccelerationStructureManager {
         return tlasHandle;
     }
 
-    public void createBLAS(long chunkKey, GeometryManager.ChunkBuffer chunkBuffer) {
+    // SYNCHRONIZED: Called from Sodium Worker Threads
+    public synchronized void createBLAS(long chunkKey, GeometryManager.ChunkBuffer chunkBuffer) {
         if (activeBLAS.containsKey(chunkKey))
             return;
 
         long vertexBufferAddr = getBufferDeviceAddress(chunkBuffer.buffer);
-        int stride = 12;
+        int stride = 12; // vec3 float
         long vertexCount = chunkBuffer.size / stride;
 
         VkAccelerationStructureGeometryKHR.Buffer geometries = VkAccelerationStructureGeometryKHR.calloc(1);
@@ -196,7 +195,7 @@ public class AccelerationStructureManager {
         maxPrimitives.put(0, (int) (vertexCount / 3));
         maxPrimitives.flip();
 
-        JNI.callPPPPP(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, buildInfo.address(),
+        JNI.callPPPPV(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, buildInfo.address(),
                 MemoryUtil.memAddress(maxPrimitives), sizeInfo.address(), vkGetAccelerationStructureBuildSizesKHRAddr);
 
         long accelerationStructureSize = sizeInfo.accelerationStructureSize();
@@ -229,11 +228,6 @@ public class AccelerationStructureManager {
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         long scratchAddr = getBufferDeviceAddress(scratchBuffer.buffer);
-
-        if (scratchAddr % minScratchAlignment != 0) {
-            VulkanRTMod.LOGGER
-                    .warn("Scratch buffer address not aligned! " + scratchAddr + " vs " + minScratchAlignment);
-        }
 
         buildInfo.dstAccelerationStructure(asHandle);
         buildInfo.scratchData().deviceAddress(scratchAddr);
@@ -270,7 +264,8 @@ public class AccelerationStructureManager {
         VulkanRTMod.LOGGER.info("Built BLAS for Chunk Key: " + chunkKey);
     }
 
-    public void buildTLAS(boolean update) {
+    // SYNCHRONIZED: Called from Main Render Thread
+    public synchronized void buildTLAS(boolean update) {
         if (activeBLAS.isEmpty())
             return;
 
@@ -298,21 +293,16 @@ public class AccelerationStructureManager {
             long chunkKey = entry.getKey();
             long blasHandle = entry.getValue();
 
-            int cx = (int) (chunkKey & 0xFFFFFFFFL);
-            int cz = (int) (chunkKey >>> 32);
+            // FIXED: Decode keys using GeometryManager's new packing logic
+            int cx = GeometryManager.unpackX(chunkKey);
+            int cy = GeometryManager.unpackY(chunkKey);
+            int cz = GeometryManager.unpackZ(chunkKey);
+
             float worldX = cx * 16.0f;
+            float worldY = cy * 16.0f;
             float worldZ = cz * 16.0f;
-            float worldY = 0.0f;
 
             VkAccelerationStructureInstanceKHR instance = instances.get(i);
-
-            // FIXED: Use .matrix().put(float[]) or put(index, val)
-            // VkTransformMatrixKHR has a flat buffer or struct fields
-            // Standard LWJGL way is accessing the transform struct
-
-            // 3x4 Row Major: [ 1 0 0 tx ]
-            // [ 0 1 0 ty ]
-            // [ 0 0 1 tz ]
 
             VkTransformMatrixKHR transform = instance.transform();
 
@@ -366,7 +356,7 @@ public class AccelerationStructureManager {
         countBuf.put(0, instanceCount);
         countBuf.flip();
 
-        JNI.callPPPPP(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, buildInfo.address(),
+        JNI.callPPPPV(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, buildInfo.address(),
                 MemoryUtil.memAddress(countBuf), sizeInfo.address(), vkGetAccelerationStructureBuildSizesKHRAddr);
 
         long tlasSize = sizeInfo.accelerationStructureSize();
@@ -465,13 +455,15 @@ public class AccelerationStructureManager {
 
         LongBuffer pMemory = MemoryUtil.memAllocLong(1);
         int res = JNI.callPPPPI(device, allocInfo.address(), 0L, MemoryUtil.memAddress(pMemory), vkAllocateMemoryAddr);
-        if (res != VK_SUCCESS)
+
+        if (res != VK_SUCCESS) {
             throw new RuntimeException("Failed to allocate AS memory: " + res);
+        }
         long memory = pMemory.get(0);
-        MemoryUtil.memFree(pMemory);
 
         JNI.callPJJJI(device, buffer, memory, 0L, vkBindBufferMemoryAddr);
 
+        MemoryUtil.memFree(pMemory);
         allocInfo.free();
         flagsInfo.free();
         memReqs.free();
@@ -517,7 +509,7 @@ public class AccelerationStructureManager {
         pCmds.flip();
         submitInfo.pCommandBuffers(pCmds);
 
-        JNI.callPJPI(queue, submitInfo.address(), VK_NULL_HANDLE, vkQueueSubmitAddr);
+        JNI.callPPPPI(queue, 1, submitInfo.address(), VK_NULL_HANDLE, vkQueueSubmitAddr);
         JNI.callPI(queue, vkQueueWaitIdleAddr);
 
         MemoryUtil.memFree(pCmds);
@@ -525,7 +517,7 @@ public class AccelerationStructureManager {
 
         PointerBuffer pFreeCmd = MemoryUtil.memAllocPointer(1);
         pFreeCmd.put(0, cmd);
-        JNI.callPPPV(device, commandPool, 1, MemoryUtil.memAddress(pFreeCmd), vkFreeCommandBuffersAddr);
+        JNI.callPJPPV(device, commandPool, 1, MemoryUtil.memAddress(pFreeCmd), vkFreeCommandBuffersAddr);
         MemoryUtil.memFree(pFreeCmd);
     }
 

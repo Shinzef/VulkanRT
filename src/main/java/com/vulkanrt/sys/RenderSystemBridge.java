@@ -22,10 +22,9 @@ public class RenderSystemBridge {
     }
 
     /**
-     * Waits for the Vulkan Semaphore and binds the Shared Texture to Texture Unit
-     * 10.
-     * This allows shaders to read it via: layout(binding = 10) uniform sampler2D
-     * ...
+     * Binds the Shared Texture to Texture Unit 10.
+     * Synchronization is handled via vkQueueWaitIdle in the backend to prevent
+     * driver crashes.
      */
     public static void bindToShader() {
         init();
@@ -34,23 +33,10 @@ public class RenderSystemBridge {
         if (textureId == 0)
             return;
 
-        // --- WAIT FOR VULKAN SEMAPHORE ---
-        if (VulkanRTMod.getInstance() != null) {
-            VGSemaphore sem = VulkanRTMod.getInstance().getRenderCompleteSemaphore();
-
-            // CRITICAL SAFETY:
-            // 1. Check if semaphore object exists.
-            // 2. Check if Vulkan has actually signaled it at least once
-            // (isSemaphoreSignaled).
-            // Waiting on an unsignaled semaphore crashes the driver instantly (0xc0000005).
-            if (sem != null && VulkanRTMod.getInstance().isSemaphoreSignaled()) {
-                // Wait for Vulkan to finish writing to the texture
-                EXTSemaphore.nglWaitSemaphoreEXT(sem.getGlHandle(), 0, 0, 0, 0, 0);
-            } else {
-                // If not ready, bind the fallback (which is safe) but DO NOT wait.
-                // This prevents the crash on the first few frames.
-            }
-        }
+        // --- SEMAPHORE WAIT DISABLED ---
+        // We use CPU-GPU sync (WaitIdle) in VulkanRTMod.renderTick() instead.
+        // This avoids the 0xc0000005 crash in nvoglv64.dll caused by semaphore race
+        // conditions.
 
         // --- BIND TO TEXTURE UNIT 10 ---
         // We use Unit 10 to avoid conflicts with standard Minecraft textures (Units 0-3
@@ -63,8 +49,7 @@ public class RenderSystemBridge {
         GL13.glActiveTexture(GL13.GL_TEXTURE0);
     }
 
-    // Legacy overlay method - disabled/safe no-op
+    // Legacy overlay method - Disabled
     public static void renderOverlay(Object client) {
-        // No-op to prevent conflicts.
     }
 }
